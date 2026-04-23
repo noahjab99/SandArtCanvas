@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="../SandArt/SandArt.csproj" Id="5cd70b08-622b-48ea-b62c-b7629b12f806" />
+  <Project Path="SandArtCanvasLibrary.csproj" />
+</Solution>
