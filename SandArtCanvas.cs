@@ -8,11 +8,15 @@ namespace SandArtCanvasLibrary
         public bool DrawDebugObjects;
         private readonly uint[] _colorMap = { 0xFF000000, 0xFFFFD700 };
 
+        private Bitmap _bitmapCanvas;
+        private Rectangle _bitmapRect;
         private bool[] _chunks; // Static Quadtree
+        private bool[] _nextChunks;
         private const int _chunkSize = 32;
         private int _chunksPerRow;
         private int _chunksPerCol;
         private byte[,] _state;
+        private bool _isResetting;
 
         private PeriodicTimer _timer;
         private bool _isMouseDown;
@@ -31,6 +35,8 @@ namespace SandArtCanvasLibrary
 
             _state = null!;
             _chunks = null!;
+            _nextChunks = null;
+            _isResetting = false;
             InitializeState();
             
             _timer = new PeriodicTimer(TimeSpan.FromMilliseconds(33));
@@ -39,6 +45,7 @@ namespace SandArtCanvasLibrary
             _rnd = new Random();
 
             _radius = 10;
+
             
         }
 
@@ -50,12 +57,19 @@ namespace SandArtCanvasLibrary
                 StartSimulation();
             }
         }
+        protected override void OnHandleDestroyed(EventArgs e)
+        {
+            base.OnHandleDestroyed(e);
+            _timer?.Dispose();
+            _bitmapCanvas?.Dispose();
+        }
 
         protected override void OnResize(EventArgs e)
         {
             base.OnResize(e);
-
+            _isResetting = true;
             InitializeState();
+            _isResetting = false;
             Invalidate();
         }
 
@@ -92,16 +106,13 @@ namespace SandArtCanvasLibrary
 
             if (DrawDebugObjects)
             {
-                //PaintChunks(e);
+                PaintChunks(e);
             }
         }
 
         private void PaintState(PaintEventArgs e)
         {
-            Bitmap bitmap = new Bitmap(Width, Height, PixelFormat.Format32bppPArgb);
-            Rectangle rect = new Rectangle(0, 0, Width, Height);
-            BitmapData bitmapData = bitmap.LockBits(rect, ImageLockMode.WriteOnly, bitmap.PixelFormat);
-
+            BitmapData bitmapData = _bitmapCanvas.LockBits(_bitmapRect, ImageLockMode.WriteOnly, _bitmapCanvas.PixelFormat);
             unsafe
             {
                 uint* dataPtr = (uint*)bitmapData.Scan0;
@@ -114,9 +125,9 @@ namespace SandArtCanvasLibrary
                 }
             }
 
-            bitmap.UnlockBits(bitmapData);
-            e.Graphics.DrawImage(bitmap, 0, 0);
-            bitmap.Dispose();
+            _bitmapCanvas.UnlockBits(bitmapData);
+            e.Graphics.DrawImage(_bitmapCanvas, 0, 0);
+
         }
 
         private void PaintChunks(PaintEventArgs e)
@@ -145,11 +156,16 @@ namespace SandArtCanvasLibrary
         {
             while (await _timer.WaitForNextTickAsync())
             {
+                if (_isResetting)
+                {
+                    continue;
+                }
                 if (_isMouseDown && ClientRectangle.Contains(_mouseLocation))
                 {
                     PlaceSand();
                 }
                 UpdateState();
+
                 Invalidate();
                 Update();
             }
@@ -171,7 +187,7 @@ namespace SandArtCanvasLibrary
                 {
                     int x = _mouseLocation.X + dx;
                     int y = _mouseLocation.Y + dy;
-                    if (ClientRectangle.Contains(x, y) && _rnd.Next(100) > 80 && (Math.Pow(dx, 2) + Math.Pow(dy, 2) <= Math.Pow(_radius, 2)))
+                    if (ClientRectangle.Contains(x, y) && _rnd.Next(100) > 70 && ((dx * dx) + (dy * dy) <= _radius * _radius))
                     {
                         _state[y, x] = 1;
                         int chunkIdx = GetChunkIdx(x, y);
@@ -190,6 +206,8 @@ namespace SandArtCanvasLibrary
                     UpdateChunk(i);
                 }
             }
+            (_nextChunks, _chunks) = (_chunks, _nextChunks);
+            Array.Fill(_nextChunks, false);
         }
 
         private void UpdateChunk(int chunkIdx)
@@ -198,76 +216,132 @@ namespace SandArtCanvasLibrary
             Point pos = GetChunkPosition(chunkIdx);
             int x = pos.X;
             int y = pos.Y;
-            
+            bool topDirty = false;
+            bool rightDirty = false;
+            bool bottomDirty = false;
+            bool leftDirty = false;
+
             for (int dy = _chunkSize - 1; dy >= 0; dy--)
             {
                 int offset = _rnd.Next(_chunkSize);
                 for (int i = 0; i < _chunkSize; i++)
                 {
                     int dx = (i + offset) % _chunkSize;
-                    if (y + dy >= Height - 1 || _state[y + dy, x + dx] == 0)
+                    if (y + dy >= Height - 1 || x + dx >= Width || _state[y + dy, x + dx] == 0)
                     {
                         continue;
                     }
-                    MoveSand(x + dx, y + dy);
+                    
+
+                    if (MoveSand(x + dx, y + dy)) {
+                        _nextChunks[chunkIdx] = true;
+                        topDirty = topDirty || (y + dy) % _chunkSize == 0;
+                        bottomDirty = bottomDirty || (y + dy) % _chunkSize == _chunkSize - 1;
+
+                        leftDirty = leftDirty || (x + dx) % _chunkSize == 0;
+                        rightDirty = rightDirty || (x + dx) % _chunkSize == _chunkSize - 1;
+                    }
+              
                 }
+
             }
+
+            if (topDirty && chunkIdx >= _chunksPerRow)
+            {
+                _nextChunks[chunkIdx - _chunksPerRow] = true;
+            }
+            if (bottomDirty && _nextChunks.Length - chunkIdx > _chunksPerRow)
+            {
+                 _nextChunks[chunkIdx + _chunksPerRow] = true;
+            }
+            if (leftDirty && chunkIdx % _chunksPerRow != 0)
+            {
+                 _nextChunks[chunkIdx - 1] = true;
+            }
+            if (rightDirty && (chunkIdx + 1) % _chunksPerRow != 0)
+            {
+                 _nextChunks[chunkIdx + 1] = true;
+            }
+
+            
         }
 
         private bool MoveSand(int x, int y)
         {
-            bool moved = false;
-            int chunkMid = GetChunkIdx(x, y + 1);
-            int chunkLeft = GetChunkIdx(x - 1, y + 1);
-            int chunkRight = GetChunkIdx(x + 1, y + 1);
 
-            if (_state[y + 1, x] == 0)
+            if (ValidMove(x, y + 1))
             {
-                _state[y + 1, x] = _state[y, x];
-                _state[y, x] = 0;
-                _chunks[chunkMid] = true;
-                moved = true;
+                if(_rnd.Next(20) > 0)
+                {
+                    _state[y + 1, x] = _state[y, x];
+                    _state[y, x] = 0;
+                }
+                return true;
+                
+            }
 
-            }
-            else if (x > 0 && x < Width - 1 && _state[y + 1, x + 1] == 0 && _state[y + 1, x - 1] == 0)
-            {
-                int choice = _rnd.Next(0, 2);
-                if (choice == 0)
-                {
-                    _state[y + 1, x - 1] = _state[y, x];
-                    _chunks[chunkLeft] = true;
-                }
-                else
-                {
-                    _state[y + 1, x + 1] = _state[y, x];
-                    _chunks[chunkRight] = true;
-                }
-                _state[y, x] = 0;
-                moved = true;
-            }
-            else if (x > 0 && _state[y + 1, x - 1] == 0)
+            int choice = RandomMove(x - 1, y + 1, x + 1, y + 1);
+            if (choice == 1 && ValidMove(x - 1, y))
             {
                 _state[y + 1, x - 1] = _state[y, x];
                 _state[y, x] = 0;
-                _chunks[chunkLeft] = true;
-                moved = true;
+                return true;
             }
-            else if (x < Width - 1 && _state[y + 1, x + 1] == 0)
+            else if (choice == 2 && ValidMove(x + 1, y))
             {
                 _state[y + 1, x + 1] = _state[y, x];
                 _state[y, x] = 0;
-                _chunks[chunkRight] = true;
-                moved = true;
+                return true;
             }
-            return moved;
+            return false;
+        }
+
+        // Given two moves, chooses 1 randomly if both valid.
+        // If one is not valid, the other is choosen instead
+        // If none is valid, no move is choosen
+        private int RandomMove(int x1, int y1, int x2, int y2)
+        {
+            if (ValidMove(x1, y1) && ValidMove(x2, y2))
+            {
+                return _rnd.Next(2) + 1;
+            }
+            else if (ValidMove(x1, y1))
+            {
+                return 1;
+            } 
+            else if (ValidMove(x2, y2))
+            {
+                return 2;
+            }
+            return 0;
+
+        }
+
+        private bool ValidMove(int x, int y)
+        {
+            if (x < 0 || y < 0 || x == Width || y == Height)
+            {
+                return false;
+            }
+            if (_state[y, x] == 1)
+            {
+                return false;
+            }
+            return true;
         }
 
         private void InitializeState()
         {
-            _state = new byte[Height, Width];
+            int width = Math.Max(1, Width);
+            int height = Math.Max(1, Height);
+            _bitmapCanvas?.Dispose();
+            _bitmapCanvas = new Bitmap(width, height, PixelFormat.Format32bppPArgb);
+            _bitmapRect = new Rectangle(0, 0, width, height);
+            _state = new byte[height, width];
             _chunksPerRow = (Width + (_chunkSize - 1)) / _chunkSize;
             _chunksPerCol = (Height + (_chunkSize - 1)) / _chunkSize;
             _chunks = new bool[_chunksPerRow * _chunksPerCol];
+            _nextChunks = new bool[_chunksPerRow * _chunksPerCol];
             Array.Fill(_chunks, false);
         }
 
